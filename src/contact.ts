@@ -17,6 +17,16 @@ export const ATTRIBUTION_FIELDS = [
 ] as const;
 export type AttributionField = (typeof ATTRIBUTION_FIELDS)[number];
 
+export type ContactMode = 'contact' | 'book';
+// Turnstile action per form, so a token solved on one form is not accepted for the other.
+export const TURNSTILE_ACTIONS: Record<ContactMode, string> = {
+	contact: 'cauchye-contact',
+	book: 'cauchye-book'
+};
+export const TURNSTILE_TOKEN_FIELD = 'cf-turnstile-response';
+// Hidden from people. The name avoids the ones browsers and password managers fill in.
+export const HONEYPOT_FIELD = 'contact_fax_hp';
+
 // Attribution values, trimmed and capped; empty ones are left out.
 export function readAttribution(data: FormData): Partial<Record<AttributionField, string>> {
 	const result: Partial<Record<AttributionField, string>> = {};

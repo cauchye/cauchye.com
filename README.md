@@ -22,10 +22,12 @@ commit webhook values. The English and Japanese pages are available at `/en` and
 Local development uses Wrangler's local D1, KV, and R2 emulation, so local work never
 touches the production resources in `wrangler.jsonc`.
 
-The contact form progressively enhances a normal POST. With JavaScript, localized field
-errors preserve entered values. Without JavaScript, the server still validates the request
-but redirects to a generic localized outcome; field values are deliberately not copied into
-URLs or cookies.
+The contact and booking forms need JavaScript: each submission carries a Cloudflare
+Turnstile token, and without JavaScript the page says so instead of offering a send button.
+Localized field errors preserve entered values; field values are never copied into URLs or
+cookies. `.dev.vars.example` holds Cloudflare's published testing keys, which always pass and
+which the server accepts on localhost only. See
+[docs/design.md](docs/design.md#contact-form-protection).
 
 Useful commands:
 
@@ -45,7 +47,9 @@ pnpm run deploy:dry-run
 
 The end-to-end tests need Playwright's browser once: `pnpm exec playwright install
 chromium-headless-shell`. Each run starts from an empty local database, bootstraps EmDash,
-and seeds the bundled content, so the suite exercises the CMS-rendered site.
+and seeds the bundled content, so the suite exercises the CMS-rendered site. The suite uses
+the Turnstile testing keys and a local stand-in for Slack, so it needs internet access but
+never sends to a real channel, whatever `.dev.vars` contains.
 
 ## Content management
 
@@ -151,10 +155,11 @@ The dedicated resources were created in the CAUCHYE ASIA account on 2026-10-13 a
 recorded in `wrangler.jsonc`: D1 `cauchye-com` (`3d0c054a-8788-44d8-bce6-1de1bd288a06`),
 KV `cauchye-com-session` (`d91506517da340fcbc5528d82988f4a1`), and R2 `cauchye-com-media`.
 
-Then add the production secret interactively and deploy:
+Then add the production secrets interactively and deploy:
 
 ```sh
 pnpm exec wrangler secret put SLACK_WEBHOOK_URL
+pnpm exec wrangler secret put CONTACT_TURNSTILE_SECRET_KEY
 pnpm run deploy:dry-run
 pnpm run deploy
 ```
@@ -168,6 +173,11 @@ while preserving paths and query strings.
 `wrangler.jsonc` is the single deployment source of truth. Its `main` is `src/worker.ts`,
 which wraps the Astro handler with the EmDash administration gate and EmDash's scheduled
 handler; the Astro Cloudflare adapter builds from the same file.
+
+The Turnstile widget **www.cauchye.com contact forms** (managed, hostname
+`www.cauchye.com` only) belongs to the same account. Its public site key is
+`CONTACT_TURNSTILE_SITE_KEY` in `wrangler.jsonc`; its secret key is the Worker secret above.
+Without the secret the contact endpoint answers `503` and delivers nothing.
 
 ## GitHub CD
 
@@ -191,13 +201,14 @@ Create the least-privilege CD token in the Cloudflare dashboard:
 Any disposable token used during initial setup is not the CD token. Do not reuse it in
 GitHub; create the restricted token above specifically for continuous deployment.
 
-The Slack webhook remains a Cloudflare Worker secret and is not passed through GitHub.
+The Slack webhook and the Turnstile secret key remain Cloudflare Worker secrets and are not
+passed through GitHub.
 
 ## Production cutover checklist
 
 1. Confirm the Cloudflare zone is active and neither hostname has a conflicting CNAME.
 2. (Done 2026-10-13) D1, KV, and R2 resources are created and recorded in `wrangler.jsonc`.
-3. Set `SLACK_WEBHOOK_URL` with `wrangler secret put`.
+3. Set `SLACK_WEBHOOK_URL` and `CONTACT_TURNSTILE_SECRET_KEY` with `wrangler secret put`.
 4. Run check, lint, test, build, and `pnpm run deploy:dry-run`.
 5. Deploy the Worker and verify `/`, `/en`, `/ja`, assets, both hostnames, metadata, and
    contact delivery.

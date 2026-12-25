@@ -35,6 +35,34 @@ Interface strings — navigation, breadcrumbs, form labels, validation and statu
 are code, not content, and are not in the CMS. The contact endpoint keeps using them
 directly.
 
+### Contact form protection
+
+`POST /api/contact` checks a submission in this order and stops at the first failure:
+
+| Check                                                        | Answer                      |
+| ------------------------------------------------------------ | --------------------------- |
+| `Origin` is the site itself                                  | `403`                       |
+| At most 5 submissions a minute per IPv4 address or IPv6 /64  | `429` with `Retry-After`    |
+| Body of at most 64 KB                                        | `413`                       |
+| Turnstile secret configured                                  | `503`                       |
+| Turnstile token present                                      | `400`                       |
+| Turnstile confirms the token for this hostname and this form | `403`, `503` if unreachable |
+| Field validation                                             | `400` with field errors     |
+
+The checks fail closed, except the rate limiter: if the binding itself fails, Turnstile still
+decides. A token works once, so the form fetches a new one after every failure other than
+`429`, and when a token expires. The widget stays invisible unless Cloudflare asks the
+visitor to interact.
+
+A filled hidden field no longer drops an inquiry, because a browser's autofill can fill it
+too: the Slack message is delivered with a `[要確認]` label instead. There is no form without
+JavaScript and no published email address as an alternative, since an address on the page
+attracts the same spam.
+
+Each submission writes one JSON log line (`event: "contact_submission"`) with its outcome,
+status, form, locale, and Turnstile error codes. It never contains names, email addresses,
+message text, tokens, or IP addresses.
+
 ### Bundled content and fallback
 
 `messages/*.json` and `src/partners.ts` remain the bundled copy of the content.

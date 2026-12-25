@@ -1,3 +1,7 @@
 SLACK_WEBHOOK_URL=
+# Turnstile on the contact forms: Cloudflare's published "always passes" testing keys. They
+# work only on localhost; the server refuses them on a public host.
+CONTACT_TURNSTILE_SITE_KEY=1x00000000000000000000AA
+CONTACT_TURNSTILE_SECRET_KEY=1x0000000000000000000000000000000AA
 # One-time token for `POST /_emdash/api/setup` while the EmDash admin is closed.
 EMDASH_BOOTSTRAP_TOKEN=
