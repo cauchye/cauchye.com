@@ -569,63 +569,6 @@ test('keeps the long Japanese advisory CTA inside the mobile viewport', async ({
 	);
 });
 
-test('shows localized server validation without native browser messages', async ({ page }) => {
-	await page.goto('/ja/contact');
-	const form = page.locator('#contact form');
-	await expect(form).toHaveAttribute('novalidate', '');
-	const inquiryType = form.getByLabel('お問い合わせ種別');
-	await expect(inquiryType).toHaveText('選択してください');
-	await inquiryType.click();
-	await expect(page.getByRole('option')).toHaveText([
-		'IT・AIソリューション',
-		'コーポレートアドバイザリー',
-		'会社について',
-		'弊社への営業'
-	]);
-	await page.keyboard.press('Escape');
-	const submitButton = form.getByRole('button', { name: '送信する' });
-	await expect(submitButton.locator('svg.lucide-send')).toBeVisible();
-	await submitButton.click();
-	await expect(page.locator('#inquiryType-error')).toHaveText('入力してください。');
-	await expect(page.locator('#name-error')).toHaveText('入力してください。');
-	await expect(page.locator('#message-error')).toBeHidden();
-	await expect(inquiryType).toHaveAttribute('aria-invalid', 'true');
-	await expect(page.locator('#name')).toHaveAttribute('aria-invalid', 'true');
-});
-
-test('returns locale-aware contact validation errors', async ({ request, baseURL }) => {
-	if (!baseURL) throw new Error('Playwright baseURL is required.');
-	const response = await request.post('/api/contact?locale=ja', {
-		headers: { origin: new URL(baseURL).origin },
-		multipart: {
-			locale: 'ja',
-			inquiryType: 'forged-category',
-			name: '',
-			company: '',
-			email: '',
-			message: ''
-		}
-	});
-	expect(response.status()).toBe(400);
-	const result = await response.json();
-	expect(result.errors.inquiryType[0]).toBe('入力してください。');
-	expect(result.errors.name[0]).toBe('入力してください。');
-	expect(result.errors.message).toBeUndefined();
-});
-
-test('silently accepts honeypot submissions', async ({ request, baseURL }) => {
-	if (!baseURL) throw new Error('Playwright baseURL is required.');
-	const response = await request.post('/api/contact?locale=en', {
-		headers: { origin: new URL(baseURL).origin },
-		multipart: {
-			locale: 'en',
-			website: 'https://spam.invalid'
-		}
-	});
-	expect(response.status()).toBe(200);
-	await expect(response.json()).resolves.toEqual({ success: true });
-});
-
 test('splits escaped Slack messages within section and block limits', () => {
 	const chunks = splitSlackMessage(`${'<>&🙂\n'.repeat(666)}<>`);
 

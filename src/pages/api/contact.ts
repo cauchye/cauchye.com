@@ -4,46 +4,68 @@ import { z } from 'zod';
 
 import {
 	type ContactInquiryType,
+	type ContactMode,
 	contactSchema,
 	escapeSlackMrkdwn,
+	HONEYPOT_FIELD,
 	MEETING_TOOLS,
 	readAttribution,
 	readBooking,
 	readContactValues,
-	splitSlackMessage
+	splitSlackMessage,
+	TURNSTILE_ACTIONS,
+	TURNSTILE_TOKEN_FIELD
 } from '../../contact';
-import { getDictionary, isLocale, type Locale } from '../../i18n';
+import { getDictionary, isLocale } from '../../i18n';
+import {
+	rateLimitKey,
+	usableTurnstileSecret,
+	verifyTurnstile
+} from '../../lib/server/contact-protection';
 
-const MAX_BODY_BYTES = 16_384;
+// Room for the longest message in Japanese, the attribution fields, and a Turnstile token.
+const MAX_BODY_BYTES = 65_536;
+const RATE_LIMIT_PERIOD_SECONDS = 60;
 
 class BodyTooLargeError extends Error {}
 
-function json(body: object, status: number) {
+type Outcome =
+	| 'accepted'
+	| 'accepted_honeypot_flagged'
+	| 'rejected_origin'
+	| 'rejected_rate_limit'
+	| 'rejected_too_large'
+	| 'rejected_malformed'
+	| 'rejected_no_token'
+	| 'rejected_turnstile'
+	| 'rejected_invalid_input'
+	| 'failed_turnstile_not_configured'
+	| 'failed_turnstile_unavailable'
+	| 'failed_slack_not_configured'
+	| 'failed_slack';
+
+// What the log line may carry. Never add contact details, message text, tokens, secrets, or
+// IP addresses here.
+interface SubmissionLog {
+	form: string | null;
+	mode: ContactMode | null;
+	locale: string | null;
+	hasToken: boolean | null;
+	turnstileErrorCodes: string[];
+	rateLimiterFailed?: boolean;
+	slackStatus?: number;
+	slackError?: string;
+}
+
+function json(body: object, status: number, headers: Record<string, string> = {}) {
 	return Response.json(body, {
 		status,
 		headers: {
 			'cache-control': 'no-store',
-			'content-type': 'application/json; charset=utf-8'
+			'content-type': 'application/json; charset=utf-8',
+			...headers
 		}
 	});
-}
-
-function wantsHtml(request: Request) {
-	return request.headers.get('accept')?.includes('text/html') ?? false;
-}
-
-function fallbackRedirect(
-	request: Request,
-	locale: Locale,
-	state: 'success' | 'error',
-	page: 'contact' | 'book' = 'contact'
-) {
-	// Native form posts can report a generic outcome without putting contact values in the URL.
-	// Field-level errors and value preservation are provided by the progressively enhanced form.
-	const target = new URL(`/${locale}/${page}`, request.url);
-	target.searchParams.set('contact', state);
-	target.hash = 'contact';
-	return Response.redirect(target, 303);
 }
 
 async function readLimitedFormData(request: Request) {
@@ -79,35 +101,86 @@ async function readLimitedFormData(request: Request) {
 }
 
 export const POST: APIRoute = async ({ request }) => {
+	const url = new URL(request.url);
+	const log: SubmissionLog = {
+		form: null,
+		mode: null,
+		locale: null,
+		hasToken: null,
+		turnstileErrorCodes: []
+	};
+	// Every submission ends here, with exactly one structured log line.
+	const finish = (
+		outcome: Outcome,
+		status: number,
+		body: object,
+		headers?: Record<string, string>
+	) => {
+		const line = JSON.stringify({ event: 'contact_submission', outcome, status, ...log });
+		if (status >= 500) console.error(line);
+		else console.log(line);
+		return json(body, status, headers);
+	};
+
+	if (request.headers.get('origin') !== url.origin) {
+		return finish('rejected_origin', 403, { unavailable: true });
+	}
+
+	const remoteIp = request.headers.get('cf-connecting-ip');
+	try {
+		const { success } = await env.CONTACT_RATE_LIMITER.limit({ key: rateLimitKey(remoteIp) });
+		if (!success) {
+			return finish(
+				'rejected_rate_limit',
+				429,
+				{ rateLimited: true },
+				{ 'retry-after': String(RATE_LIMIT_PERIOD_SECONDS) }
+			);
+		}
+	} catch {
+		// The limiter only caps volume; Turnstile still decides about this submission.
+		log.rateLimiterFailed = true;
+	}
+
 	const contentLength = Number(request.headers.get('content-length') ?? 0);
 	if (contentLength > MAX_BODY_BYTES) {
-		return json({ unavailable: true }, 413);
+		return finish('rejected_too_large', 413, { unavailable: true });
 	}
 
 	let data: FormData;
 	try {
 		data = await readLimitedFormData(request);
 	} catch (error) {
-		if (error instanceof BodyTooLargeError) {
-			return json({ unavailable: true }, 413);
-		}
-		return json({ unavailable: true }, 400);
+		return error instanceof BodyTooLargeError
+			? finish('rejected_too_large', 413, { unavailable: true })
+			: finish('rejected_malformed', 400, { unavailable: true });
 	}
 
-	const localeValue = String(
-		data.get('locale') ?? new URL(request.url).searchParams.get('locale') ?? ''
-	);
+	const localeValue = String(data.get('locale') ?? url.searchParams.get('locale') ?? '');
 	const locale = isLocale(localeValue) ? localeValue : 'en';
 	const messages = getDictionary(locale);
 	const values = readContactValues(data);
+	const isBooking = String(data.get('mode') ?? '') === 'book';
+	const mode: ContactMode = isBooking ? 'book' : 'contact';
+	const action = TURNSTILE_ACTIONS[mode];
+	const token = String(data.get(TURNSTILE_TOKEN_FIELD) ?? '');
+	Object.assign(log, { form: action, mode, locale, hasToken: token !== '' });
 
-	if (String(data.get('website') ?? '') !== '') {
-		return wantsHtml(request)
-			? fallbackRedirect(request, locale, 'success')
-			: json({ success: true }, 200);
+	const secret = usableTurnstileSecret(env.CONTACT_TURNSTILE_SECRET_KEY, url.hostname);
+	if (!secret) {
+		return finish('failed_turnstile_not_configured', 503, { unavailable: true });
+	}
+	if (!token) return finish('rejected_no_token', 400, { verificationFailed: true });
+
+	const verification = await verifyTurnstile({ secret, token, action, remoteIp });
+	log.turnstileErrorCodes = verification.errorCodes;
+	if (verification.status === 'unavailable') {
+		return finish('failed_turnstile_unavailable', 503, { unavailable: true });
+	}
+	if (verification.status !== 'passed') {
+		return finish('rejected_turnstile', 403, { verificationFailed: true });
 	}
 
-	const isBooking = String(data.get('mode') ?? '') === 'book';
 	const parsed = contactSchema(messages).safeParse(values);
 	const bookingResult = readBooking(data, messages, isBooking);
 	if (!parsed.success || Object.keys(bookingResult.errors).length) {
@@ -115,18 +188,16 @@ export const POST: APIRoute = async ({ request }) => {
 			...(parsed.success ? {} : z.flattenError(parsed.error).fieldErrors),
 			...bookingResult.errors
 		};
-		return wantsHtml(request)
-			? fallbackRedirect(request, locale, 'error', isBooking ? 'book' : 'contact')
-			: json({ values, errors }, 400);
+		return finish('rejected_invalid_input', 400, { values, errors });
 	}
 
 	const webhook = env.SLACK_WEBHOOK_URL;
-	if (!webhook) {
-		console.error('Contact submission unavailable: SLACK_WEBHOOK_URL is not configured.');
-		return wantsHtml(request)
-			? fallbackRedirect(request, locale, 'error', isBooking ? 'book' : 'contact')
-			: json({ values, unavailable: true }, 503);
-	}
+	if (!webhook) return finish('failed_slack_not_configured', 503, { values, unavailable: true });
+
+	// A person can end up here when the browser fills in the hidden field, so the inquiry is
+	// delivered with a label instead of being dropped.
+	const honeypotFilled = String(data.get(HONEYPOT_FIELD) ?? '') !== '';
+	const label = honeypotFilled ? '[要確認] ' : '';
 
 	const { inquiryType, name, company, email, message } = parsed.data;
 	const { booking } = bookingResult;
@@ -175,15 +246,23 @@ export const POST: APIRoute = async ({ request }) => {
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({
-				text: `${booking ? 'MTG予約リクエスト' : 'お問い合わせ'}（${escapeSlackMrkdwn(inquiryTypeLabel)}）: ${escapeSlackMrkdwn(name)}`,
+				text: `${label}${booking ? 'MTG予約リクエスト' : 'お問い合わせ'}（${escapeSlackMrkdwn(inquiryTypeLabel)}）: ${escapeSlackMrkdwn(name)}`,
 				blocks: [
 					{
 						type: 'header',
 						text: {
 							type: 'plain_text',
-							text: booking ? '新しいMTG予約リクエスト' : '新しいお問い合わせ'
+							text: `${label}${booking ? '新しいMTG予約リクエスト' : '新しいお問い合わせ'}`
 						}
 					},
+					...(honeypotFilled
+						? [
+								detail(
+									'要確認',
+									'画面に表示されない項目に入力がありました。自動送信の可能性があります（ブラウザの自動入力でも起こります）。'
+								)
+							]
+						: []),
 					...(booking ? [detail('希望日時', escapeSlackMrkdwn(bookingText))] : []),
 					detail('お問い合わせ種別', escapeSlackMrkdwn(inquiryTypeLabel)),
 					detail('お名前', escapeSlackMrkdwn(name)),
@@ -208,20 +287,15 @@ export const POST: APIRoute = async ({ request }) => {
 			})
 		});
 	} catch (error) {
-		console.error('Contact submission failed while calling Slack.', error);
-		return wantsHtml(request)
-			? fallbackRedirect(request, locale, 'error', isBooking ? 'book' : 'contact')
-			: json({ values, unavailable: true }, 502);
+		// Only the error name: the message can contain the webhook URL.
+		log.slackError = error instanceof Error ? error.name : 'unknown';
+		return finish('failed_slack', 502, { values, unavailable: true });
 	}
 
 	if (!response.ok) {
-		console.error('Slack webhook rejected a contact submission.', { status: response.status });
-		return wantsHtml(request)
-			? fallbackRedirect(request, locale, 'error', isBooking ? 'book' : 'contact')
-			: json({ values, unavailable: true }, 502);
+		log.slackStatus = response.status;
+		return finish('failed_slack', 502, { values, unavailable: true });
 	}
 
-	return wantsHtml(request)
-		? fallbackRedirect(request, locale, 'success', isBooking ? 'book' : 'contact')
-		: json({ success: true }, 200);
+	return finish(honeypotFilled ? 'accepted_honeypot_flagged' : 'accepted', 200, { success: true });
 };

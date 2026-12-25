@@ -17,8 +17,20 @@
 	"vars": {
 		// EmDash administration (/_emdash/admin and its first-admin setup API) is closed.
 		// Set to "true" only while staff need the admin.
-		"EMDASH_ADMIN_ENABLED": "false"
+		"EMDASH_ADMIN_ENABLED": "false",
+		// Public site key of the Turnstile widget "www.cauchye.com contact forms". Its secret is
+		// the Worker secret CONTACT_TURNSTILE_SECRET_KEY.
+		"CONTACT_TURNSTILE_SITE_KEY": "0x4AAAAAAHBXAD3PPV--2VnG"
 	},
+	// Contact and booking submissions: 5 per minute for one IPv4 address or IPv6 /64.
+	"ratelimits": [
+		{
+			"name": "CONTACT_RATE_LIMITER",
+			// Unique within the CAUCHYE ASIA account; Workers sharing an id share the counters.
+			"namespace_id": "261226",
+			"simple": { "limit": 5, "period": 60 }
+		}
+	],
 	// Dedicated resources in the CAUCHYE ASIA account (created 2026-10-13).
 	"d1_databases": [
 		{

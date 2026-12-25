@@ -1,4 +1,5 @@
 ---
+import { env } from 'cloudflare:workers';
 import { Check, Send } from 'lucide-astro';
 
 import InquiryTypeSelect from '../InquiryTypeSelect.svelte';
@@ -10,7 +11,9 @@ import {
 	ATTRIBUTION_FIELDS,
 	BOOKING_SLOTS,
 	BOOKING_TIMES,
+	HONEYPOT_FIELD,
 	MEETING_TOOLS,
+	TURNSTILE_ACTIONS,
 	bookingWindow
 } from '../../contact';
 import type { Dictionary, Locale } from '../../i18n';
@@ -18,12 +21,11 @@ import type { Dictionary, Locale } from '../../i18n';
 interface Props {
 	locale: Locale;
 	messages: Dictionary;
-	state?: 'success' | 'error';
 	// `book`: the meeting request page, where the first preferred slot is required.
 	mode?: 'contact' | 'book';
 }
 
-const { locale, messages: m, state, mode = 'contact' } = Astro.props;
+const { locale, messages: m, mode = 'contact' } = Astro.props;
 const isBooking = mode === 'book';
 const slotWindow = bookingWindow();
 const toolLabels: Record<(typeof MEETING_TOOLS)[number], string> = {
@@ -65,10 +67,7 @@ const inquiryTypes = [
 
 			<div
 				data-contact-success
-				class:list={[
-					'items-start gap-3 self-center rounded-xl bg-muted/60 p-6',
-					state === 'success' ? 'flex' : 'hidden'
-				]}
+				class="hidden items-start gap-3 self-center rounded-xl bg-muted/60 p-6"
 				role="status"
 				tabindex="-1"
 			>
@@ -88,10 +87,14 @@ const inquiryTypes = [
 				method="POST"
 				action={`/api/contact?locale=${locale}`}
 				novalidate
-				class:list={['flex flex-col gap-5', state === 'success' && 'hidden']}
+				class="flex flex-col gap-5"
 				data-submit-label={isBooking ? m.booking_submit : m.form_submit}
 				data-submitting-label={m.form_submitting}
 				data-unavailable-message={m.form_error_unavailable}
+				data-rate-limit-message={m.form_error_rate_limit}
+				data-check-failed-message={m.form_error_check}
+				data-check-wait-message={m.form_check_wait}
+				data-check-interactive-message={m.form_check_interactive}
 				data-weekend-message={m.booking_error_weekend}
 			>
 				<input type="hidden" name="locale" value={locale} />
@@ -101,10 +104,22 @@ const inquiryTypes = [
 						<input type="hidden" name={field} value="" data-attribution={field} />
 					))
 				}
-				<div class="hidden" aria-hidden="true">
-					<label for="website">Website</label>
-					<input id="website" name="website" type="text" tabindex="-1" autocomplete="off" />
+				{/* Off-screen rather than display:none, which simple bots know to skip. */}
+				<div class="absolute top-0 -left-[9999px] size-px overflow-hidden" aria-hidden="true">
+					<label for={HONEYPOT_FIELD}>{m.form_label_honeypot}</label>
+					<input
+						id={HONEYPOT_FIELD}
+						name={HONEYPOT_FIELD}
+						type="text"
+						tabindex="-1"
+						autocomplete="off"
+					/>
 				</div>
+				<noscript>
+					<p class="rounded-lg bg-destructive/15 px-4 py-3 text-sm text-destructive">
+						{m.form_noscript}
+					</p>
+				</noscript>
 
 				<FieldGroup class="gap-5">
 					<Field>
@@ -272,18 +287,31 @@ const inquiryTypes = [
 					</Field>
 				</FieldGroup>
 
+				{/* Turnstile stays invisible unless Cloudflare asks the visitor to interact. */}
+				<div
+					data-turnstile
+					data-sitekey={env.CONTACT_TURNSTILE_SITE_KEY}
+					data-action={TURNSTILE_ACTIONS[mode]}
+					data-language={locale}
+					class="-mb-5 data-interactive:mb-0"
+				>
+				</div>
+
+				<p
+					data-form-notice
+					role="status"
+					class="hidden rounded-lg bg-muted/60 px-4 py-3 text-sm leading-relaxed"
+				>
+				</p>
 				<p
 					data-form-error
 					role="alert"
-					class:list={[
-						'rounded-lg bg-destructive/15 px-4 py-3 text-sm text-destructive',
-						state === 'error' ? 'block' : 'hidden'
-					]}
+					class="hidden rounded-lg bg-destructive/15 px-4 py-3 text-sm leading-relaxed text-destructive"
 				>
-					{m.form_error_unavailable}
 				</p>
 
-				<Button type="submit" variant="brand" class="h-12 gap-2 self-start px-8">
+				{/* Enabled by the script: without JavaScript the form cannot be sent. */}
+				<Button type="submit" variant="brand" class="h-12 gap-2 self-start px-8" disabled>
 					<span data-submit-text>{isBooking ? m.booking_submit : m.form_submit}</span>
 					<Send />
 				</Button>
@@ -293,10 +321,14 @@ const inquiryTypes = [
 </section>
 
 <script>
+	import { TURNSTILE_TOKEN_FIELD } from '../../contact';
+	import { createTurnstileCheck } from '../../lib/turnstile-check';
+
 	type ContactResponse = {
 		success?: boolean;
 		errors?: Record<string, string[]>;
 		unavailable?: boolean;
+		verificationFailed?: boolean;
 	};
 
 	const form = document.querySelector<HTMLFormElement>('[data-contact-form]');
@@ -334,73 +366,136 @@ const inquiryTypes = [
 		// Attribution is best effort.
 	}
 
-	form?.addEventListener('submit', async (event) => {
-		event.preventDefault();
+	if (form) setUpSubmission(form);
+
+	function setUpSubmission(form: HTMLFormElement) {
 		const button = form.querySelector<HTMLButtonElement>('button[type="submit"]');
 		const buttonText = form.querySelector<HTMLElement>('[data-submit-text]');
+		const formNotice = form.querySelector<HTMLElement>('[data-form-notice]');
 		const formError = form.querySelector<HTMLElement>('[data-form-error]');
-		const submitLabel = form.dataset.submitLabel ?? '';
-		const submittingLabel = form.dataset.submittingLabel ?? '';
+		const container = form.querySelector<HTMLElement>('[data-turnstile]');
+		if (!container) return;
 
-		form.querySelectorAll<HTMLElement>('[data-error-for]').forEach((error) => {
-			error.textContent = '';
-			error.classList.add('hidden');
-		});
-		form.querySelectorAll<HTMLElement>('[aria-invalid]').forEach((field) => {
-			field.removeAttribute('aria-invalid');
-			field.closest<HTMLElement>('[data-slot="field"]')?.removeAttribute('data-invalid');
-		});
-		formError?.classList.add('hidden');
-		if (button) button.disabled = true;
-		if (buttonText) buttonText.textContent = submittingLabel;
+		const show = (element: HTMLElement | null, message = '') => {
+			if (!element) return;
+			element.textContent = message;
+			element.classList.toggle('hidden', !message);
+		};
 
-		try {
-			const response = await fetch(form.action, {
-				method: 'POST',
-				headers: { accept: 'application/json' },
-				body: new FormData(form)
+		// The visitor pressed send before the check was done: say what to do, and keep the
+		// message in step with the check until it passes.
+		let waiting = false;
+		const showCheckState = () => {
+			const { state } = check;
+			show(
+				formNotice,
+				state === 'pending'
+					? form.dataset.checkWaitMessage
+					: state === 'interactive'
+						? form.dataset.checkInteractiveMessage
+						: ''
+			);
+			show(formError, state === 'failed' ? form.dataset.checkFailedMessage : '');
+			if (state === 'passed') waiting = false;
+		};
+		const check = createTurnstileCheck(container, () => {
+			if (waiting) showCheckState();
+		});
+
+		if (button) button.disabled = false;
+
+		form.addEventListener('submit', async (event) => {
+			event.preventDefault();
+			if (button?.disabled) return;
+
+			form.querySelectorAll<HTMLElement>('[data-error-for]').forEach((error) => {
+				error.textContent = '';
+				error.classList.add('hidden');
 			});
-			const result = (await response.json()) as ContactResponse;
+			form.querySelectorAll<HTMLElement>('[aria-invalid]').forEach((field) => {
+				field.removeAttribute('aria-invalid');
+				field.closest<HTMLElement>('[data-slot="field"]')?.removeAttribute('data-invalid');
+			});
+			show(formNotice);
+			show(formError);
 
-			if (response.ok && result.success) {
-				form.reset();
-				const dataLayer = ((window as unknown as { dataLayer?: object[] }).dataLayer ??= []);
-				dataLayer.push({
-					event:
-						form.querySelector<HTMLInputElement>('[name="mode"]')?.value === 'book'
-							? 'booking_submit'
-							: 'contact_submit',
-					page: location.pathname
-				});
-				form.classList.add('hidden');
-				success?.classList.remove('hidden');
-				success?.classList.add('flex');
-				success?.focus();
+			const { token } = check;
+			if (!token) {
+				waiting = true;
+				if (check.state === 'failed') check.restart();
+				showCheckState();
 				return;
 			}
 
-			Object.entries(result.errors ?? {}).forEach(([fieldName, messages]) => {
-				const field = form.elements.namedItem(fieldName);
-				const fieldControl = form.querySelector<HTMLElement>(`[data-field-control="${fieldName}"]`);
-				const error = form.querySelector<HTMLElement>(`[data-error-for="${fieldName}"]`);
-				const invalidControl = fieldControl ?? (field instanceof HTMLElement ? field : null);
-				if (invalidControl) {
-					invalidControl.setAttribute('aria-invalid', 'true');
-					invalidControl
-						.closest<HTMLElement>('[data-slot="field"]')
-						?.setAttribute('data-invalid', 'true');
+			if (button) button.disabled = true;
+			if (buttonText) buttonText.textContent = form.dataset.submittingLabel ?? '';
+
+			// A token works once, so every failure needs a new one. The rate limit is the
+			// exception: it answers before the token is looked at.
+			let tokenSpent = true;
+			try {
+				const body = new FormData(form);
+				body.set(TURNSTILE_TOKEN_FIELD, token);
+				const response = await fetch(form.action, {
+					method: 'POST',
+					headers: { accept: 'application/json' },
+					body
+				});
+				if (response.status === 429) {
+					tokenSpent = false;
+					show(formError, form.dataset.rateLimitMessage);
+					return;
 				}
-				if (error) {
-					error.textContent = messages[0] ?? '';
-					error.classList.remove('hidden');
+				const result = (await response.json()) as ContactResponse;
+
+				if (response.ok && result.success) {
+					tokenSpent = false;
+					check.stop();
+					form.reset();
+					const dataLayer = ((window as unknown as { dataLayer?: object[] }).dataLayer ??= []);
+					dataLayer.push({
+						event:
+							form.querySelector<HTMLInputElement>('[name="mode"]')?.value === 'book'
+								? 'booking_submit'
+								: 'contact_submit',
+						page: location.pathname
+					});
+					form.classList.add('hidden');
+					success?.classList.remove('hidden');
+					success?.classList.add('flex');
+					success?.focus();
+					return;
 				}
-			});
-			if (result.unavailable || !result.errors) formError?.classList.remove('hidden');
-		} catch {
-			formError?.classList.remove('hidden');
-		} finally {
-			if (button) button.disabled = false;
-			if (buttonText) buttonText.textContent = submitLabel;
-		}
-	});
+
+				Object.entries(result.errors ?? {}).forEach(([fieldName, messages]) => {
+					const field = form.elements.namedItem(fieldName);
+					const fieldControl = form.querySelector<HTMLElement>(
+						`[data-field-control="${fieldName}"]`
+					);
+					const error = form.querySelector<HTMLElement>(`[data-error-for="${fieldName}"]`);
+					const invalidControl = fieldControl ?? (field instanceof HTMLElement ? field : null);
+					if (invalidControl) {
+						invalidControl.setAttribute('aria-invalid', 'true');
+						invalidControl
+							.closest<HTMLElement>('[data-slot="field"]')
+							?.setAttribute('data-invalid', 'true');
+					}
+					if (error) {
+						error.textContent = messages[0] ?? '';
+						error.classList.remove('hidden');
+					}
+				});
+				if (result.verificationFailed) show(formError, form.dataset.checkFailedMessage);
+				else if (result.unavailable || !result.errors) {
+					show(formError, form.dataset.unavailableMessage);
+				}
+			} catch {
+				show(formError, form.dataset.unavailableMessage);
+			} finally {
+				if (tokenSpent) check.restart();
+				if (button) button.disabled = false;
+				if (buttonText) buttonText.textContent = form.dataset.submitLabel ?? '';
+			}
+		});
+	}
 </script>
